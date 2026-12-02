@@ -1,10 +1,3 @@
-# manaba
-
-manaba.jpのmcp
-scraperのコアのみ実装
-取得しかできません
-
-
 ## usage
 
 ```bash
