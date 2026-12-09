@@ -5,7 +5,10 @@ description = "manabababa"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
-dependencies = ["beautifulsoup4>=4.12", "curl_cffi>=0.17"]
+dependencies = [
+    "curl_cffi>=0.17",
+    "selectolax>=1.0.2",
+]
 
 [project.scripts]
 manaba = "manaba.__main__:main"
