@@ -319,3 +319,25 @@ def test_quiz_list_and_detail():
     assert detail.submission == Submission.NOT_SUBMITTED
     assert detail.submission_text is not None
     assert "正解" not in detail.submission_text
+
+
+def test_text_skips_comments_scripts_and_ruby_and_decodes_entities():
+    article = parse_news(
+        "course_1_news_2",
+        '<h2 class="msg-subject">お知<b>ら</b>せ<!--x--></h2><span class="msg-date">2026-01-02 10:00</span>'
+        '<div class="msg-info"><ruby>架空<rt>かくう</rt></ruby>&nbsp;太郎</div>'
+        '<div class="msg-text"><p>一行目<br>二<b>行</b>目</p><style>p{}</style><!--hidden-->'
+        '<a href="course_1?a=1&amp;b=2">A &amp; B</a></div>',
+    )
+    assert (article.title, article.author) == ("お知 ら せ", "架空 太郎")
+    assert article.text == "一行目\n二\n行\n目\nA & B"
+    assert article.links[0].url == "course_1?a=1&b=2"
+
+
+def test_selectors_do_not_match_the_node_itself():
+    html = (
+        '<table class="stdlist"><tr class="row"><td><a class="project-title" href="x">P</a></td>'
+        "<td>個人</td><td>受付中</td><td></td><td></td><td></td></tr></table>"
+    )
+    [project] = parse_projects(html)
+    assert (project.title, project.path) == ("P", None)

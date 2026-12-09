@@ -11,6 +11,7 @@ class ReceptionStatus(StrEnum):
     CLOSED = "closed"
     UNKNOWN = "unknown"
 
+
 class Submission(StrEnum):
     SUBMITTED = "submitted"
     NOT_SUBMITTED = "not_submitted"

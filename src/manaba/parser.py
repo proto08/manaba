@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from bs4 import BeautifulSoup, Comment, Tag
+from selectolax.lexbor import LexborHTMLParser, LexborNode
 
 from .model import (
     Assignment,
@@ -55,26 +56,63 @@ def _submission(text: str | None) -> Submission | None:
     return Submission.UNKNOWN
 
 
-def _soup(html: str) -> BeautifulSoup:
-    return BeautifulSoup(html, "html.parser")
+# Text under these tags is not body text (BeautifulSoup's get_text skipped it too).
+NOT_TEXT = frozenset({"script", "style", "template", "rt", "rp"})
 
 
-def _text(tag: Tag) -> str:
-    return " ".join(tag.get_text(" ", strip=True).split())
+def _soup(html: str) -> LexborNode:
+    root = LexborHTMLParser(html).root
+    if root is None:
+        raise ParseError("HTML を解析できない")
+    return root
 
 
-def _attribute(tag: Tag, name: str) -> str:
-    """Return an attribute as a single string."""
-    value = tag.get(name)
-    if not isinstance(value, str):
-        raise ParseError(f"<{tag.name}> に {name} がない")
-    return value
+def _select(node: LexborNode, selector: str) -> list[LexborNode]:
+    """Like node.css, but only descendants. Lexbor also matches the node itself."""
+    return [match for match in node.css(selector) if match != node]
+
+
+def _select_one(node: LexborNode, selector: str) -> LexborNode | None:
+    return next(iter(_select(node, selector)), None)
+
+
+def _strings(node: LexborNode) -> Iterator[str]:
+    """Yield the text nodes in document order, without comments and NOT_TEXT."""
+    for descendant in node.traverse(include_text=True):
+        text = descendant.text_content
+        if text is None:
+            continue
+        parent = descendant.parent
+        while parent is not None and parent.tag not in NOT_TEXT:
+            parent = parent.parent
+        if parent is None:
+            yield text
+
+
+def _stripped(node: LexborNode) -> list[str]:
+    return [stripped for text in _strings(node) if (stripped := text.strip())]
+
+
+def _text(node: LexborNode) -> str:
+    return " ".join(word for text in _strings(node) for word in text.split())
+
+
+def _attribute(node: LexborNode, name: str) -> str:
+    """Return an attribute as a single string. An attribute without a value is empty."""
+    attributes = node.attributes
+    if name not in attributes:
+        raise ParseError(f"<{node.tag}> に {name} がない")
+    return attributes[name] or ""
+
+
+def _children(node: LexborNode, tag: str) -> Iterator[LexborNode]:
+    return (child for child in node.iter() if child.tag == tag)
 
 
 def parse_course_ids(html: str) -> list[int]:
     matches = (
         re.fullmatch(r"course_(\d+)", _attribute(anchor, "href"))
-        for anchor in _soup(html).select("a[href]")
+        for anchor in _select(_soup(html), "a[href]")
     )
     course_ids = list(dict.fromkeys(int(match[1]) for match in matches if match is not None))
     if not course_ids:
@@ -84,14 +122,14 @@ def parse_course_ids(html: str) -> list[int]:
 
 def parse_course(course_id: int, html: str) -> Course:
     soup = _soup(html)
-    name = soup.select_one("#coursename[title]")
+    name = _select_one(soup, "#coursename[title]")
     if name is None:
         raise ParseError(f"course_{course_id}: コース名がない")
-    information = soup.select_one(".coursedata-info")
+    information = _select_one(soup, ".coursedata-info")
     parts = _text(information).split(" ", 1) if information is not None else []
     year = int(parts[0]) if parts and parts[0].isdigit() else None
-    code = soup.select_one(".coursecode")
-    teachers = [_text(teacher) for teacher in soup.select(".courseteacher") if _text(teacher)]
+    code = _select_one(soup, ".coursecode")
+    teachers = [_text(teacher) for teacher in _select(soup, ".courseteacher") if _text(teacher)]
     return Course(
         course_id,
         _attribute(name, "title"),
@@ -106,10 +144,10 @@ def _integer(text: str) -> int | None:
     return int(text) if text.isdigit() else None
 
 
-def _table_or_empty(soup: BeautifulSoup, selector: str, empty_message: str) -> Tag | None:
+def _table_or_empty(soup: LexborNode, selector: str, empty_message: str) -> LexborNode | None:
     """Return the table. Only a screen that says there is nothing counts as empty."""
-    table = soup.select_one(selector)
-    if table is None and empty_message not in soup.get_text():
+    table = _select_one(soup, selector)
+    if table is None and empty_message not in "".join(_strings(soup)):
         raise ParseError(f"{selector} がない")
     return table
 
@@ -119,9 +157,9 @@ def parse_contents(html: str) -> list[Content]:
         _soup(html), "table.contentslist", "このコースにはコンテンツはありません"
     )
     contents = []
-    for row in table.select("tr") if table is not None else []:
-        link = row.select_one(".about-contents a[href]")
-        information = row.select_one(".info-contents")
+    for row in _select(table, "tr") if table is not None else []:
+        link = _select_one(row, ".about-contents a[href]")
+        information = _select_one(row, ".info-contents")
         if link is None or information is None:
             raise ParseError("コンテンツの行が想定と違う")
         count = re.search(r"全\s*(\d+)\s*ページ", _text(information))
@@ -137,20 +175,18 @@ def parse_contents(html: str) -> list[Content]:
     return contents
 
 
-def _lines(tag: Tag) -> str:
+def _lines(node: LexborNode) -> str:
     """Extract the body text while keeping paragraph breaks."""
-    for hidden in tag(["script", "style"]):
-        hidden.decompose()
-    lines = (" ".join(line.split()) for line in tag.get_text("\n").splitlines())
+    lines = (" ".join(line.split()) for line in "\n".join(_strings(node)).splitlines())
     return "\n".join(line for line in lines if line)
 
 
 def parse_news_list(html: str) -> list[NewsSummary]:
     table = _table_or_empty(_soup(html), "table.stdlist", "ニュースはありません")
     news = []
-    for row in table.select("tr:not(.title)") if table is not None else []:
-        cells = row.find_all("td")
-        link = row.select_one("td.newstext a[href]")
+    for row in _select(table, "tr:not(.title)") if table is not None else []:
+        cells = _select(row, "td")
+        link = _select_one(row, "td.newstext a[href]")
         if len(cells) < 3 or link is None:
             raise ParseError("ニュースの行が想定と違う")
         news.append(
@@ -159,7 +195,7 @@ def parse_news_list(html: str) -> list[NewsSummary]:
                 _text(link),
                 _text(cells[1]),
                 _datetime(_text(cells[2])),
-                row.select_one("td.newstext.unread") is not None,
+                _select_one(row, "td.newstext.unread") is not None,
             )
         )
     return news
@@ -167,35 +203,33 @@ def parse_news_list(html: str) -> list[NewsSummary]:
 
 def parse_news(path: str, html: str) -> News:
     soup = _soup(html)
-    title = soup.select_one("h2.msg-subject")
-    body = soup.select_one(".msg-text")
-    information = soup.select_one(".msg-info")
-    date = soup.select_one(".msg-date")
+    title = _select_one(soup, "h2.msg-subject")
+    body = _select_one(soup, ".msg-text")
+    information = _select_one(soup, ".msg-info")
+    date = _select_one(soup, ".msg-date")
     if title is None or body is None or information is None or date is None:
         raise ParseError(f"{path}: ニュースの構造が想定と違う")
-    for comment in title.find_all(string=lambda string: isinstance(string, Comment)):
-        comment.extract()
-    for modified in body.select(".msg-lastmod"):
+    for modified in _select(body, ".msg-lastmod"):
         modified.decompose()
-    for caption in information.select(".msg-info-caption"):
+    for caption in _select(information, ".msg-info-caption"):
         caption.decompose()
-    links = [Link(_text(anchor), _attribute(anchor, "href")) for anchor in body.select("a[href]")]
+    links = [Link(_text(anchor), _attribute(anchor, "href")) for anchor in _select(body, "a[href]")]
     return News(path, _text(title), _text(information), _datetime(_text(date)), _lines(body), links)
 
 
 def parse_content_page(path: str, html: str) -> ContentPage:
     soup = _soup(html)
-    title = soup.select_one("h1.pagetitle")
+    title = _select_one(soup, "h1.pagetitle")
     if title is None:
         raise ParseError(f"{path}: ページのタイトルがない")
-    body = soup.select_one(".articletext")
+    body = _select_one(soup, ".articletext")
     pages = [
         Link(_text(anchor), _attribute(anchor, "href"))
-        for anchor in soup.select("ul.contentslist li a[href]")
+        for anchor in _select(soup, "ul.contentslist li a[href]")
     ]
     attachments = [
         Link(_text(anchor), _attribute(anchor, "href"))
-        for anchor in soup.select(".inlineaf-description a[href]")
+        for anchor in _select(soup, ".inlineaf-description a[href]")
     ]
     return ContentPage(
         path, _text(title), _lines(body) if body is not None else "", pages, attachments
@@ -205,13 +239,13 @@ def parse_content_page(path: str, html: str) -> ContentPage:
 def parse_projects(html: str) -> list[Project]:
     table = _table_or_empty(_soup(html), "table.stdlist", "プロジェクトはありません")
     projects = []
-    for row in table.select("tr:not(.title)") if table is not None else []:
-        cells = row.find_all("td")
-        heading = row.select_one(".project-title")
+    for row in _select(table, "tr:not(.title)") if table is not None else []:
+        cells = _select(row, "td")
+        heading = _select_one(row, ".project-title")
         if len(cells) < 6 or heading is None:
             raise ParseError("プロジェクトの行が想定と違う")
-        link = heading.select_one("a[href]")
-        status = list(cells[2].stripped_strings)
+        link = _select_one(heading, "a[href]")
+        status = _stripped(cells[2])
         submission = " ".join(status[1:])
         method = _text(cells[1])
         status_text = status[0] if status else ""
@@ -244,17 +278,17 @@ def _datetime(text: str) -> datetime | None:
 
 
 def parse_tasks(html: str) -> list[Task]:
-    table = _soup(html).select_one("table.stdlist")
+    table = _select_one(_soup(html), "table.stdlist")
     if table is None:
         # The screen for zero tasks has not been observed. Do not silently return an empty list.
         raise ParseError("未提出課題の表がない")
     tasks = []
-    for row in table.select("tr.row0, tr.row1"):
-        cells = row.find_all("td")
-        link = row.select_one(".myassignments-title a[href]")
+    for row in _select(table, "tr.row0, tr.row1"):
+        cells = _select(row, "td")
+        link = _select_one(row, ".myassignments-title a[href]")
         if len(cells) < 5 or link is None:
             raise ParseError("未提出課題の行が想定と違う")
-        course = cells[2].select_one("a[href]")
+        course = _select_one(cells[2], "a[href]")
         if course is None:
             raise ParseError("未提出課題のコースが分からない")
         course_id = re.fullmatch(r"course_(\d+)", _attribute(course, "href"))
@@ -275,9 +309,9 @@ def parse_tasks(html: str) -> list[Task]:
     return tasks
 
 
-def _status(cell: Tag) -> tuple[str, str | None]:
+def _status(cell: LexborNode) -> tuple[str, str | None]:
     """Split a cell such as "受付終了 / 提出済み (1ファイル)" into status and submission."""
-    parts = [" ".join(string.split()) for string in cell.stripped_strings]
+    parts = [" ".join(string.split()) for string in _stripped(cell)]
     submission = " ".join(parts[1:])
     return (parts[0] if parts else ""), (None if submission in ("", "-") else submission)
 
@@ -285,12 +319,12 @@ def _status(cell: Tag) -> tuple[str, str | None]:
 def _assignments(html: str, empty_message: str) -> list[Assignment]:
     table = _table_or_empty(_soup(html), "table.stdlist", empty_message)
     assignments = []
-    for row in table.select("tr:not(.title)") if table is not None else []:
-        cells = row.find_all("td")
-        heading = row.select_one("td h3")
+    for row in _select(table, "tr:not(.title)") if table is not None else []:
+        cells = _select(row, "td")
+        heading = _select_one(row, "td h3")
         if len(cells) < 4 or heading is None:
             raise ParseError("課題の行が想定と違う")
-        link = heading.select_one("a[href]")
+        link = _select_one(heading, "a[href]")
         status, submission = _status(cells[1])
         assignments.append(
             Assignment(
@@ -320,22 +354,21 @@ def parse_surveys(html: str) -> list[Assignment]:
 
 
 def parse_assignment_detail(path: str, html: str) -> AssignmentDetail:
-    table = _soup(html).select_one("table.stdlist-report, table.stdlist-query")
-    title = table.select_one("tr.title th") if table is not None else None
+    table = _select_one(_soup(html), "table.stdlist-report, table.stdlist-query")
+    title = _select_one(table, "tr.title th") if table is not None else None
     if table is None or title is None:
         raise ParseError(f"{path}: 課題の表がない")
-    for form in table.select("form"):  # Such as the add-to-calendar button
+    for form in _select(table, "form"):  # Such as the add-to-calendar button
         form.decompose()
     fields = {}
-    for row in table.select("tr"):
-        header, cell = row.find("th", recursive=False), row.find("td", recursive=False)
+    for row in _select(table, "tr"):
+        header, cell = next(_children(row, "th"), None), next(_children(row, "td"), None)
         if header is not None and cell is not None:
             fields[_text(header)] = cell
     if "状態" not in fields:
         raise ParseError(f"{path}: 状態の欄がない")
-    for link in fields["状態"].select(
-        "a"
-    ):  # Links such as "see the answers" are not part of the status
+    # Links such as "see the answers" are not part of the status
+    for link in _select(fields["状態"], "a"):
         link.decompose()
     status, submission = _status(fields["状態"])
 
@@ -375,12 +408,14 @@ def parse_grades(html: str) -> list[Grade]:
     if table is None:
         return []
     grades = []
-    for title in table.select("h3.grade-title"):
-        row = title.find_parent("tr")
-        cell = row.select_one("td.grade") if row is not None else None
+    for title in _select(table, "h3.grade-title"):
+        row = title.parent
+        while row is not None and row.tag != "tr":
+            row = row.parent
+        cell = _select_one(row, "td.grade") if row is not None else None
         if cell is None:
             raise ParseError("成績の行が想定と違う")
-        link = cell.select_one("a[href]")
+        link = _select_one(cell, "a[href]")
         path = _attribute(link, "href") if link is not None else None
         if link is not None:
             link.decompose()  # The "review answers" link is not a score
