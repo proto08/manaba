@@ -69,11 +69,12 @@ def _soup(html: str) -> LexborNode:
 
 def _select(node: LexborNode, selector: str) -> list[LexborNode]:
     """Like node.css, but only descendants. Lexbor also matches the node itself."""
-    return [match for match in node.css(selector) if match != node]
+    # Compare node identity: LexborNode == serializes both subtrees to HTML, which is quadratic.
+    return [match for match in node.css(selector) if match.mem_id != node.mem_id]
 
 
 def _select_one(node: LexborNode, selector: str) -> LexborNode | None:
-    return next(iter(_select(node, selector)), None)
+    return next((match for match in node.css(selector) if match.mem_id != node.mem_id), None)
 
 
 def _strings(node: LexborNode) -> Iterator[str]:
